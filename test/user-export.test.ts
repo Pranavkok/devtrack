@@ -20,13 +20,14 @@ const mocks = vi.hoisted(() => ({
   getServerSession: vi.fn(),
   resolveAppUser: vi.fn(),
   supabaseFrom: vi.fn(),
+  rpc: vi.fn(),
 }));
 
 vi.mock("@/lib/server-session", () => ({ getServerSession: mocks.getServerSession }));
 vi.mock("@/lib/auth", () => ({ authOptions: {} }));
 vi.mock("@/lib/resolve-user", () => ({ resolveAppUser: mocks.resolveAppUser }));
 vi.mock("@/lib/supabase", () => ({
-  supabaseAdmin: { from: mocks.supabaseFrom },
+  supabaseAdmin: { from: mocks.supabaseFrom, rpc: mocks.rpc },
 }));
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
@@ -60,37 +61,18 @@ function buildChain(result: unknown) {
   return { chain, resolve };
 }
 
-/**
- * Quick setup: wires supabaseAdmin.from() so that:
- *  - data_export_audit queries return { data: auditRow, error: null }
- *  - All other tables return { data: [], error: null }
- *
- * `auditRow` null means "no recent export" → rate limit not hit.
- */
-function setupSupabase(auditRow: unknown = null) {
-  const auditInsert = vi.fn().mockResolvedValue({ data: null, error: null });
+function setupSupabase(retryAfterSeconds = 0) {
+  mocks.rpc.mockResolvedValue({ data: retryAfterSeconds, error: null });
+  const filter = { eq: vi.fn().mockReturnThis() };
+  const auditUpdate = vi.fn().mockReturnValue(filter);
+  const auditDelete = vi.fn().mockReturnValue(filter);
   const emptyResult = { data: [], error: null };
   const singleResult = { data: { id: "user-1", github_login: "alice", bio: "", is_public: false, leaderboard_opt_in: false, weekly_digest_opt_in: false, timezone: "UTC", created_at: "2024-01-01T00:00:00Z" }, error: null };
   const streakMilestonesSelect = vi.fn().mockReturnValue(buildChain(emptyResult).chain);
 
   mocks.supabaseFrom.mockImplementation((table: string) => {
     if (table === "data_export_audit") {
-      return {
-        select: vi.fn().mockReturnValue({
-          eq: vi.fn().mockReturnValue({
-            eq: vi.fn().mockReturnValue({
-              gte: vi.fn().mockReturnValue({
-                order: vi.fn().mockReturnValue({
-                  limit: vi.fn().mockReturnValue({
-                    maybeSingle: vi.fn().mockResolvedValue({ data: auditRow, error: null }),
-                  }),
-                }),
-              }),
-            }),
-          }),
-        }),
-        insert: auditInsert,
-      };
+      return { update: auditUpdate, delete: auditDelete };
     }
     if (table === "users") {
       const { chain } = buildChain(singleResult);
@@ -104,7 +86,7 @@ function setupSupabase(auditRow: unknown = null) {
     return { select: vi.fn().mockReturnValue(chain) };
   });
 
-  return { auditInsert, streakMilestonesSelect };
+  return { auditDelete, auditUpdate, streakMilestonesSelect };
 }
 
 type HistoryRow = { id: string; user_id: string };
@@ -194,21 +176,21 @@ describe("GET /api/user/export", () => {
   // ── Rate limiting ───────────────────────────────────────────────────────
 
   it("returns 429 when an export was made within the last hour", async () => {
-    setupSupabase({ created_at: new Date().toISOString() });
+    setupSupabase(3600);
     const { GET } = await import("@/app/api/user/export/route");
     const res = await GET(makeRequest());
     expect(res.status).toBe(429);
   });
 
   it("includes Retry-After header in 429 response", async () => {
-    setupSupabase({ created_at: new Date().toISOString() });
+    setupSupabase(3600);
     const { GET } = await import("@/app/api/user/export/route");
     const res = await GET(makeRequest());
     expect(res.headers.get("Retry-After")).toBeTruthy();
   });
 
   it("includes retryAfterSeconds in 429 response body", async () => {
-    setupSupabase({ created_at: new Date().toISOString() });
+    setupSupabase(3600);
     const { GET } = await import("@/app/api/user/export/route");
     const res = await GET(makeRequest());
     const body = await res.json();
@@ -217,7 +199,7 @@ describe("GET /api/user/export", () => {
   });
 
   it("allows export when no recent export record exists", async () => {
-    setupSupabase(null);
+    setupSupabase();
     const { GET } = await import("@/app/api/user/export/route");
     const res = await GET(makeRequest());
     expect(res.status).toBe(200);
@@ -226,14 +208,14 @@ describe("GET /api/user/export", () => {
   // ── ZIP response ────────────────────────────────────────────────────────
 
   it("returns Content-Type application/zip", async () => {
-    setupSupabase(null);
+    setupSupabase();
     const { GET } = await import("@/app/api/user/export/route");
     const res = await GET(makeRequest());
     expect(res.headers.get("Content-Type")).toBe("application/zip");
   });
 
   it("returns a non-empty response body", async () => {
-    setupSupabase(null);
+    setupSupabase();
     const { GET } = await import("@/app/api/user/export/route");
     const res = await GET(makeRequest());
     const buf = await res.arrayBuffer();
@@ -241,7 +223,7 @@ describe("GET /api/user/export", () => {
   });
 
   it("sets Content-Disposition as attachment with .zip filename", async () => {
-    setupSupabase(null);
+    setupSupabase();
     const { GET } = await import("@/app/api/user/export/route");
     const res = await GET(makeRequest());
     const cd = res.headers.get("Content-Disposition") ?? "";
@@ -250,7 +232,7 @@ describe("GET /api/user/export", () => {
   });
 
   it("sets Cache-Control: no-store", async () => {
-    setupSupabase(null);
+    setupSupabase();
     const { GET } = await import("@/app/api/user/export/route");
     const res = await GET(makeRequest());
     expect(res.headers.get("Cache-Control")).toBe("no-store");
@@ -318,24 +300,24 @@ describe("GET /api/user/export", () => {
   // ── Audit logging ───────────────────────────────────────────────────────
 
   it("writes an audit log entry for a successful export", async () => {
-    const { auditInsert } = setupSupabase(null);
+    const { auditUpdate } = setupSupabase();
     const { GET } = await import("@/app/api/user/export/route");
     await GET(makeRequest());
-    expect(auditInsert).toHaveBeenCalledOnce();
-    const [row] = auditInsert.mock.calls[0];
-    expect(row.user_id).toBe("user-1");
+    expect(auditUpdate).toHaveBeenCalledOnce();
+    const [row] = auditUpdate.mock.calls[0];
+    expect(mocks.rpc).toHaveBeenCalledWith("reserve_data_export", { p_user_id: "user-1", p_id: expect.any(String) });
     expect(row.action).toBe("export");
   });
 
   it("does not write an audit log entry when rate-limited", async () => {
-    const { auditInsert } = setupSupabase({ created_at: new Date().toISOString() });
+    const { auditUpdate } = setupSupabase(3600);
     const { GET } = await import("@/app/api/user/export/route");
     await GET(makeRequest());
-    expect(auditInsert).not.toHaveBeenCalled();
+    expect(auditUpdate).not.toHaveBeenCalled();
   });
 
   it("queries the correct column names for streak milestones", async () => {
-    const { streakMilestonesSelect } = setupSupabase(null);
+    const { streakMilestonesSelect } = setupSupabase();
     const { GET } = await import("@/app/api/user/export/route");
     await GET(makeRequest());
     expect(streakMilestonesSelect).toHaveBeenCalledWith("id, streak_count, achieved_at");
@@ -429,7 +411,7 @@ it("fails explicitly when an export dataset cannot be read", async () => {
     githubLogin: "alice",
   });
   mocks.resolveAppUser.mockResolvedValue({ id: "user-1" });
-  const { auditInsert } = setupSupabase();
+  const { auditUpdate, auditDelete } = setupSupabase();
   const original = mocks.supabaseFrom.getMockImplementation()!;
   mocks.supabaseFrom.mockImplementation((table: string) =>
     table === "goals"
@@ -440,5 +422,6 @@ it("fails explicitly when an export dataset cannot be read", async () => {
   const response = await GET(new NextRequest("http://localhost/api/user/export"));
   expect(response.status).toBe(503);
   expect(await response.json()).toEqual({ error: "Export data is unavailable" });
-  expect(auditInsert).not.toHaveBeenCalled();
+  expect(auditUpdate).not.toHaveBeenCalled();
+  expect(auditDelete).toHaveBeenCalledOnce();
 });

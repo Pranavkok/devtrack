@@ -1,3 +1,4 @@
+import { reserveExport, completeExport, releaseExport } from "@/lib/export-reservation";
 import { checkedExportQuery } from "@/lib/export-query";
 /**
  * GET /api/user/export
@@ -37,9 +38,6 @@ export const dynamic = "force-dynamic";
 
 const EXPORT_VERSION = "1";
 
-/** 1 export per hour per user (shared with /api/user/data-export). */
-const RATE_LIMIT_MS = 60 * 60 * 1000;
-
 // ---------------------------------------------------------------------------
 // Security helpers
 // ---------------------------------------------------------------------------
@@ -72,45 +70,6 @@ function redact(value: unknown): unknown {
     return out;
   }
   return value;
-}
-
-// ---------------------------------------------------------------------------
-// Audit / rate-limit helpers  (shared table with data-export)
-// ---------------------------------------------------------------------------
-
-async function getRecentExport(userId: string): Promise<Date | null> {
-  const since = new Date(Date.now() - RATE_LIMIT_MS).toISOString();
-  const { data } = checkedExportQuery(
-    await supabaseAdmin
-      .from("data_export_audit")
-      .select("created_at")
-      .eq("user_id", userId)
-      .eq("action", "export")
-      .gte("created_at", since)
-      .order("created_at", { ascending: false })
-      .limit(1)
-      .maybeSingle()
-  );
-  return data ? new Date(data.created_at as string) : null;
-}
-
-async function writeAuditLog(userId: string, req: NextRequest): Promise<void> {
-  try {
-    const ip =
-      req.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ??
-      req.headers.get("x-real-ip") ??
-      null;
-    const userAgent = req.headers.get("user-agent") ?? null;
-    await supabaseAdmin.from("data_export_audit").insert({
-      user_id: userId,
-      action: "export",
-      ip,
-      user_agent: userAgent,
-    });
-  } catch (err) {
-    // Non-fatal — audit failure must never block the export.
-    console.error("[export] audit log failed:", err);
-  }
 }
 
 // ---------------------------------------------------------------------------
@@ -265,6 +224,7 @@ async function collectSnapshots(userId: string) {
 // ---------------------------------------------------------------------------
 
 export async function GET(req: NextRequest) {
+  let reservationId: string | undefined;
   try {
     // Authentication
     const session = await getServerSession(authOptions);
@@ -280,21 +240,9 @@ export async function GET(req: NextRequest) {
     const userId = user.id;
 
     // Rate limiting
-    const lastExport = await getRecentExport(userId);
-    if (lastExport) {
-      const retryMs = RATE_LIMIT_MS - (Date.now() - lastExport.getTime());
-      const retrySeconds = Math.ceil(retryMs / 1000);
-      return NextResponse.json(
-        {
-          error: "Rate limit exceeded. You may export your data once per hour.",
-          retryAfterSeconds: retrySeconds,
-        },
-        {
-          status: 429,
-          headers: { "Retry-After": String(retrySeconds) },
-        }
-      );
-    }
+    const reservation = await reserveExport(user.id);
+    if (typeof reservation !== "string") return reservation;
+    reservationId = reservation;
 
     // Collect all datasets in parallel for speed.
     const [profile, goals, streaks, snapshots] = await Promise.all([
@@ -357,10 +305,10 @@ export async function GET(req: NextRequest) {
       },
     });
 
-    // Count only exports whose datasets and archive were built successfully.
-    await writeAuditLog(userId, req);
+    await completeExport(reservationId, req);
     return response;
   } catch {
+    if (reservationId) await releaseExport(reservationId);
     return NextResponse.json(
       { error: "Export data is unavailable" },
       { status: 503 }

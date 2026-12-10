@@ -1228,6 +1228,7 @@ export type Database = {
       };
     };
     Functions: {
+      reserve_data_export: { Args: { p_user_id: string; p_id: string }; Returns: number };
       delete_app_user: { Args: { p_user_id: string; p_github_id: string }; Returns: boolean };
       rollover_goals: { Args: { p_user_id: string; p_now: string }; Returns: undefined };
       claim_cron_job: { Args: { p_name: string; p_token: string }; Returns: Json };

@@ -1,3 +1,4 @@
+import { reserveExport, completeExport, releaseExport } from "@/lib/export-reservation";
 import { checkedExportQuery } from "@/lib/export-query";
 import { csvCell } from "@/lib/csv";
 import { getServerSession } from "@/lib/server-session";
@@ -9,13 +10,6 @@ import { clearLeaderboardCache } from "@/lib/leaderboard";
 import { invalidatePublicProfile } from "@/lib/public-profile-tags";
 
 export const dynamic = "force-dynamic";
-
-// ---------------------------------------------------------------------------
-// Constants
-// ---------------------------------------------------------------------------
-
-/** How long a user must wait between data exports (milliseconds). */
-const EXPORT_RATE_LIMIT_MS = 60 * 60 * 1000; // 1 hour
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -62,24 +56,8 @@ function redactSensitiveFields(value: unknown): unknown {
   return value;
 }
 
-/**
- * Writes an audit row to `data_export_audit`.  Non-fatal — a logging failure
- * must never block the export or the delete.
- *
- * Schema (create once in a migration):
- *
- *   create table data_export_audit (
- *     id          uuid primary key default gen_random_uuid(),
- *     user_id     uuid not null references users(id) on delete cascade,
- *     action      text not null,          -- 'export' | 'delete'
- *     ip          text,
- *     user_agent  text,
- *     created_at  timestamptz not null default now()
- *   );
- */
-async function writeAuditLog(
+async function writeDeleteAuditLog(
   userId: string,
-  action: "export" | "delete",
   req: NextRequest | null
 ): Promise<void> {
   try {
@@ -91,7 +69,7 @@ async function writeAuditLog(
 
     await supabaseAdmin.from("data_export_audit").insert({
       user_id: userId,
-      action,
+      action: "delete",
       ip,
       user_agent: userAgent,
     });
@@ -99,29 +77,6 @@ async function writeAuditLog(
     // Intentionally swallowed — audit failure must not fail the request.
     console.error("[audit] Failed to write audit log:", err);
   }
-}
-
-/**
- * Checks whether the user has exported data recently.
- * Returns the Date of the last export if within the rate-limit window, or
- * null if the user is allowed to export now.
- */
-async function getRecentExport(userId: string): Promise<Date | null> {
-  const since = new Date(Date.now() - EXPORT_RATE_LIMIT_MS).toISOString();
-
-  const { data } = checkedExportQuery(
-    await supabaseAdmin
-      .from("data_export_audit")
-      .select("created_at")
-      .eq("user_id", userId)
-      .eq("action", "export")
-      .gte("created_at", since)
-      .order("created_at", { ascending: false })
-      .limit(1)
-      .maybeSingle()
-  );
-
-  return data ? new Date(data.created_at as string) : null;
 }
 
 // ---------------------------------------------------------------------------
@@ -147,6 +102,7 @@ async function getRecentExport(userId: string): Promise<Date | null> {
  * `requiresRecentAuth()` guard here before the rate-limit check.
  */
 export async function GET(req: NextRequest) {
+  let reservationId: string | undefined;
   try {
     // --- Authentication --------------------------------------------------
     const session = await getServerSession(authOptions);
@@ -162,24 +118,9 @@ export async function GET(req: NextRequest) {
     const format = req.nextUrl.searchParams.get("format"); // "csv" | null (default: json)
 
     // --- Rate limiting ---------------------------------------------------
-    const lastExport = await getRecentExport(user.id);
-    if (lastExport) {
-      const retryAfterMs =
-        EXPORT_RATE_LIMIT_MS - (Date.now() - lastExport.getTime());
-      const retryAfterSecs = Math.ceil(retryAfterMs / 1000);
-      return NextResponse.json(
-        {
-          error: "Rate limit exceeded. You may export your data once per hour.",
-          retryAfterSeconds: retryAfterSecs,
-        },
-        {
-          status: 429,
-          headers: {
-            "Retry-After": String(retryAfterSecs),
-          },
-        }
-      );
-    }
+    const reservation = await reserveExport(user.id);
+    if (typeof reservation !== "string") return reservation;
+    reservationId = reservation;
 
     // --- Data collection -------------------------------------------------
     // Every query is scoped to `user.id` which was resolved from the
@@ -370,10 +311,10 @@ export async function GET(req: NextRequest) {
       response = NextResponse.json(exportPayload);
     }
 
-    // Count only exports whose data was successfully collected and serialized.
-    await writeAuditLog(user.id, "export", req);
+    await completeExport(reservationId, req);
     return response;
   } catch {
+    if (reservationId) await releaseExport(reservationId);
     return NextResponse.json(
       { error: "Export data is unavailable" },
       { status: 503 }
@@ -412,7 +353,7 @@ export async function DELETE(req: NextRequest) {
   }
 
   // --- Audit log (before deletion so the row still exists) -------------
-  await writeAuditLog(user.id, "delete", req);
+  await writeDeleteAuditLog(user.id, req);
 
   // The stored login, read before the row goes: after a GitHub rename the
   // session can still carry the old one, and the cached profile lives

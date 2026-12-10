@@ -19,6 +19,7 @@ const mocks = vi.hoisted(() => ({
   getServerSession: vi.fn(),
   resolveAppUser: vi.fn(),
   supabaseFrom: vi.fn(),
+  rpc: vi.fn(),
 }));
 
 vi.mock("@/lib/server-session", () => ({
@@ -27,7 +28,7 @@ vi.mock("@/lib/server-session", () => ({
 vi.mock("@/lib/auth", () => ({ authOptions: {} }));
 vi.mock("@/lib/resolve-user", () => ({ resolveAppUser: mocks.resolveAppUser }));
 vi.mock("@/lib/supabase", () => ({
-  supabaseAdmin: { from: mocks.supabaseFrom },
+  supabaseAdmin: { from: mocks.supabaseFrom, rpc: mocks.rpc },
 }));
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
@@ -75,17 +76,14 @@ function buildChain(result: unknown) {
   return { chain, resolve };
 }
 
-/**
- * Quick setup: wires supabaseAdmin.from() so that:
- *  - data_export_audit queries return { data: auditRow, error: null }
- *  - streak_milestones queries return milestoneRow or empty
- *  - All other tables return appropriate mock data or empty arrays
- */
 function setupSupabase(
-  auditRow: unknown = null,
+  retryAfterSeconds = 0,
   streakMilestonesData: unknown[] = []
 ) {
-  const auditInsert = vi.fn().mockResolvedValue({ data: null, error: null });
+  mocks.rpc.mockResolvedValue({ data: retryAfterSeconds, error: null });
+  const filter = { eq: vi.fn().mockReturnThis() };
+  const auditUpdate = vi.fn().mockReturnValue(filter);
+  const auditDelete = vi.fn().mockReturnValue(filter);
   const emptyResult = { data: [], error: null };
   const userResult = {
     data: {
@@ -100,24 +98,7 @@ function setupSupabase(
 
   mocks.supabaseFrom.mockImplementation((table: string) => {
     if (table === "data_export_audit") {
-      return {
-        select: vi.fn().mockReturnValue({
-          eq: vi.fn().mockReturnValue({
-            eq: vi.fn().mockReturnValue({
-              gte: vi.fn().mockReturnValue({
-                order: vi.fn().mockReturnValue({
-                  limit: vi.fn().mockReturnValue({
-                    maybeSingle: vi
-                      .fn()
-                      .mockResolvedValue({ data: auditRow, error: null }),
-                  }),
-                }),
-              }),
-            }),
-          }),
-        }),
-        insert: auditInsert,
-      };
+      return { update: auditUpdate, delete: auditDelete };
     }
     if (table === "users") {
       const { chain } = buildChain(userResult);
@@ -132,7 +113,7 @@ function setupSupabase(
     return { select: vi.fn().mockReturnValue(chain) };
   });
 
-  return { auditInsert };
+  return { auditDelete, auditUpdate };
 }
 
 // ─── Tests ────────────────────────────────────────────────────────────────────
@@ -174,14 +155,14 @@ describe("GET /api/user/data-export", () => {
   // ── Rate limiting ───────────────────────────────────────────────────────
 
   it("returns 429 when an export was made within the last hour", async () => {
-    setupSupabase({ created_at: new Date().toISOString() });
+    setupSupabase(3600);
     const { GET } = await import("@/app/api/user/data-export/route");
     const res = await GET(makeRequest());
     expect(res.status).toBe(429);
   });
 
   it("allows export when no recent export record exists", async () => {
-    setupSupabase(null);
+    setupSupabase();
     const { GET } = await import("@/app/api/user/data-export/route");
     const res = await GET(makeRequest());
     expect(res.status).toBe(200);
@@ -204,7 +185,7 @@ describe("GET /api/user/data-export", () => {
         achieved_at: "2026-06-22T00:00:00Z",
       },
     ];
-    setupSupabase(null, mockMilestones);
+    setupSupabase(0, mockMilestones);
 
     const { GET } = await import("@/app/api/user/data-export/route");
     const res = await GET(makeRequest());
@@ -250,19 +231,19 @@ describe("GET /api/user/data-export", () => {
   // ── Audit logging ───────────────────────────────────────────────────────
 
   it("writes an audit log entry for a successful export", async () => {
-    const { auditInsert } = setupSupabase(null);
+    const { auditUpdate } = setupSupabase();
     const { GET } = await import("@/app/api/user/data-export/route");
     await GET(makeRequest());
-    expect(auditInsert).toHaveBeenCalledOnce();
-    const [row] = auditInsert.mock.calls[0];
-    expect(row.user_id).toBe("user-1");
+    expect(auditUpdate).toHaveBeenCalledOnce();
+    const [row] = auditUpdate.mock.calls[0];
+    expect(mocks.rpc).toHaveBeenCalledWith("reserve_data_export", { p_user_id: "user-1", p_id: expect.any(String) });
     expect(row.action).toBe("export");
   });
 
   // ── CSV format ──────────────────────────────────────────────────────────
 
   function withGoals(goals: Record<string, unknown>[]) {
-    setupSupabase(null);
+    setupSupabase();
     const original = mocks.supabaseFrom.getMockImplementation()!;
     mocks.supabaseFrom.mockImplementation((table: string) =>
       table === "goals"
@@ -376,7 +357,7 @@ it("fails explicitly when an export dataset cannot be read", async () => {
     githubLogin: "alice",
   });
   mocks.resolveAppUser.mockResolvedValue({ id: "user-1" });
-  const { auditInsert } = setupSupabase();
+  const { auditUpdate, auditDelete } = setupSupabase();
   const original = mocks.supabaseFrom.getMockImplementation()!;
   mocks.supabaseFrom.mockImplementation((table: string) =>
     table === "goals"
@@ -391,5 +372,6 @@ it("fails explicitly when an export dataset cannot be read", async () => {
   expect(await response.json()).toEqual({
     error: "Export data is unavailable",
   });
-  expect(auditInsert).not.toHaveBeenCalled();
+  expect(auditUpdate).not.toHaveBeenCalled();
+  expect(auditDelete).toHaveBeenCalledOnce();
 });

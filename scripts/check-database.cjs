@@ -79,6 +79,16 @@ async function main() {
     await db.exec(`INSERT INTO users(id, github_id, github_login) VALUES ('u1', '101', 'owner');
       INSERT INTO collaboration_rooms(id,name,repo_owner,repo_name,created_by) VALUES ('11111111-1111-1111-1111-111111111111','room','owner','repo','owner');
       INSERT INTO room_invitations(id,room_id,github_username,github_id,invited_by) VALUES ('22222222-2222-2222-2222-222222222222','11111111-1111-1111-1111-111111111111','member','202','owner');`);
+    const reserveExport = async () =>
+      (await db.query("SELECT reserve_data_export('u1', gen_random_uuid()) AS wait")).rows[0].wait;
+    await db.exec("SET ROLE service_role");
+    assert.equal(await reserveExport(), 0);
+    assert.ok(await reserveExport() > 0, "An active reservation blocks a second export");
+    await db.exec("UPDATE data_export_audit SET created_at = now() - interval '1 hour' WHERE user_id = 'u1'");
+    assert.equal(await reserveExport(), 0, "Abandoned reservations expire");
+    await db.exec("UPDATE data_export_audit SET action = 'export' WHERE user_id = 'u1'");
+    assert.ok(await reserveExport() > 0, "Completed exports still count toward the limit");
+    await db.exec("RESET ROLE");
     const respond = (id) =>
       db.query(
         `SELECT respond_to_room_invitation('22222222-2222-2222-2222-222222222222',$1,true) AS result`,
